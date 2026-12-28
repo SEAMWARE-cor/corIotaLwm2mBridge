@@ -20,10 +20,13 @@ shorter one.
 - **The records**: the observe's response and each notification - `{ "3303/0/5700": 21.5, "@deviceId": "<endpoint name>" }`,
   a column per resource path; the registration itself - `@deviceId`, `@lifetime`, `@lwm2m` (the version),
   `@binding`, `@objects` (its link list), so the entity is there before a value is.
-- **A value** is text/plain, which has no types: a number when it reads as one, else a string. An LwM2M
-  boolean is 1 or 0 - the attribute's `"as": "boolean"` makes it one.
-- A notification no observation has - a client de-registered, a DataChannel removed - is reset (RST): the
-  client stops it. A record of a client no DataChannel takes is no record.
+- **A value** is text/plain, which has no types: a number when it reads as one (decimal), else a string. An
+  LwM2M boolean is 1 or 0 - the attribute's `"as": "boolean"` makes it one.
+- **A DataChannel made, changed or removed** while its clients are registered: what is observed of them is what
+  their DataChannel says from then on.
+- A notification no observation has - a client de-registered, a DataChannel removed - is reset (RST),
+  confirmable or not: the client stops it. A record of a client no DataChannel takes is no record.
+- A datagram is 2048 bytes at the most; a longer one is dropped, and logged.
 
 ## Write-back - Writes
 
@@ -85,9 +88,20 @@ LwM2M 1.1's Send; block-wise transfer; the provisioning API (a DataChannel comes
 file); iotagent-lwm2m's lazy attributes (a read per query); the server's own retransmission settings
 (RFC 7252's defaults: 2 s, 4 retransmissions).
 
-## Build and test
+## Testing
 
-    make && make test          # no transport library; the tests run python3 and curl
+    make                 # no transport library
+    make unit            # the unit tests: no broker, no device - test/unitTests/, one file per source file
+    make unit-san        # ... under the address and undefined-behaviour sanitizers
+    make unit-valgrind   # ... under valgrind
+    make test            # the functional tests: a broker with this plugin; python3 and curl
+    make coverage        # both, and the lines of each source file that they ran
 
-`test/funcTests/lwm2mClient.py` plays the clients - CoAP by hand: it registers, answers Reads, Observes, Writes
-(a read-only resource refused) and Executes, and notifies when the test changes a resource.
+The unit tests register and drive the plugin as the broker does, with corBridge's `bridgeTestBroker` on the
+broker's side, and talk CoAP to its server over UDP. Messages are checked against RFC 7252's own examples; time (the
+retransmissions, a lifetime) is a clock the test moves; what does not happen by itself - no memory, no socket - is a
+mock (`test/unitTests/mocks.h`).
+
+In the functional tests `test/funcTests/lwm2mClient.py` plays the clients - CoAP by hand: it registers, answers
+Reads, Observes, Writes (a read-only resource refused) and Executes, notifies when the test changes a resource, and
+stops when it is reset.

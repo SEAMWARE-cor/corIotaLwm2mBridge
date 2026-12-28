@@ -11,6 +11,7 @@
 # --fail-execute 4.05). What the server asked goes to the log, a line each:
 #
 #   REGISTERED rd/<id>  |  OBSERVE <path>  |  READ <path>  |  WRITE <path> <value>  |  EXECUTE <path> [<arguments>]
+#   RESET <path>        a notification answered with an RST: the client does not notify that observation any more
 #
 # The test drives it over HTTP on the control port:
 #
@@ -100,6 +101,7 @@ class Client:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.pending = {}                              # mid -> event, response
+        self.notified = {}                             # mid -> path, token: the notifications sent
 
     def nextMid(self):
         self.mid = (self.mid + 1) & 0xFFFF
@@ -135,7 +137,9 @@ class Client:
             return
         self.seq += 1
         options = [(OBSERVE, uint(self.seq)), (CONTENT_FORMAT, b"")]
-        self.sock.sendto(encode(NON, CONTENT, self.nextMid(), token, options, self.res[path].encode()), self.server)
+        mid = self.nextMid()
+        self.notified[mid] = (path, token)
+        self.sock.sendto(encode(NON, CONTENT, mid, token, options, self.res[path].encode()), self.server)
 
     def answer(self, mid, token, code, options=(), payload=b""):
         self.sock.sendto(encode(ACK, code, mid, token, list(options), payload), self.server)
@@ -148,6 +152,12 @@ class Client:
                 if mid in self.pending:
                     self.pending[mid][1] = (mtype, code, mid, token, options, payload)
                     self.pending[mid][0].set()
+                elif mtype == RST and mid in self.notified:
+                    path, token = self.notified[mid]
+                    with self.lock:
+                        if self.observers.get(path) == token:
+                            del self.observers[path]
+                            self.log.write("RESET %s\n" % path)
                 continue
             path = "/".join(v.decode() for n, v in options if n == URI_PATH)
             with self.lock:
