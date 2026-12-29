@@ -34,7 +34,7 @@
 #include <stdint.h>                                   // uint32_t
 #include <stdio.h>                                    // snprintf
 #include <stdlib.h>                                   // malloc, calloc, free, strtod, strtoll
-#include <string.h>                                   // strcmp, strncmp, strchr, strdup, strlen, memcpy, memcmp, strtok_r, strerror
+#include <string.h>                                   // strcmp, strncmp, strchr, strpbrk, strdup, strlen, memcpy, memcmp, strtok_r, strerror
 #include <sys/socket.h>                               // socket, bind, sendto, recvfrom
 #include <time.h>                                     // clock_gettime
 #include <unistd.h>                                   // close
@@ -161,6 +161,7 @@ typedef struct Outbox
 #define MAX_SENDS          5                          // the first and 4 retransmissions
 #define RESPONSE_WAIT     60.0                        // a separate response no later than this after the ack
 #define REQUESTS_MAX    1024
+#define DATAGRAM_MAX    2048                          // RFC 7252, 4.6: a message is 1152 bytes at the most, unless both know better
 
 static const BridgeBroker*  brokerP      = NULL;
 static Lwm2mExecuteEnded    executeEnded = NULL;
@@ -200,25 +201,11 @@ static double now(void)
 //
 static const char* addrText(const struct sockaddr_storage* aP, char* buf, int size)
 {
-  char host[64] = "?";
-  int  port     = 0;
+  const struct sockaddr_in6* a6P = (const struct sockaddr_in6*) aP;   // the socket's family: an IPv4 client is ::ffff:a.b.c.d
+  char                       host[64] = "?";
 
-  if (aP->ss_family == AF_INET6)
-  {
-    const struct sockaddr_in6* a6P = (const struct sockaddr_in6*) aP;
-
-    inet_ntop(AF_INET6, &a6P->sin6_addr, host, sizeof(host));
-    port = ntohs(a6P->sin6_port);
-  }
-  else if (aP->ss_family == AF_INET)
-  {
-    const struct sockaddr_in* a4P = (const struct sockaddr_in*) aP;
-
-    inet_ntop(AF_INET, &a4P->sin_addr, host, sizeof(host));
-    port = ntohs(a4P->sin_port);
-  }
-
-  snprintf(buf, size, "%s:%d", host, port);
+  inet_ntop(AF_INET6, &a6P->sin6_addr, host, sizeof(host));
+  snprintf(buf, size, "[%s]:%d", host, ntohs(a6P->sin6_port));
   return buf;
 }
 
@@ -421,9 +408,14 @@ static bool requestSend(Client* cP, RequestKind kind, int code, const char* path
   }
 
   Request* rP = calloc(1, sizeof(Request));
+  Observe* oP = (kind == RequestObserve) ? calloc(1, sizeof(Observe)) : NULL;
 
-  if (rP == NULL)
+  if ((rP == NULL) || ((kind == RequestObserve) && (oP == NULL)) || ((executionId != NULL) && ((rP->executionId = strdup(executionId)) == NULL)))
+  {
+    free(rP);
+    free(oP);
     return false;
+  }
 
   CoapMessage   m;
   unsigned char observeStore[4];
@@ -459,7 +451,9 @@ static bool requestSend(Client* cP, RequestKind kind, int code, const char* path
 
   if (rP->len < 0)
   {
+    free(rP->executionId);
     free(rP);
+    free(oP);
     return false;
   }
 
@@ -467,7 +461,7 @@ static bool requestSend(Client* cP, RequestKind kind, int code, const char* path
   rP->mid         = m.mid;
   memcpy(rP->token, m.token, 8);
   snprintf(rP->ep, sizeof(rP->ep), "%s", cP->ep);
-  rP->executionId = (executionId != NULL) ? strdup(executionId) : NULL;
+
   rP->addr        = cP->addr;
   rP->addrLen     = cP->addrLen;
   rP->sends       = 1;
@@ -475,17 +469,12 @@ static bool requestSend(Client* cP, RequestKind kind, int code, const char* path
 
   datagramSend(rP->dgram, rP->len, &rP->addr, rP->addrLen);
 
-  if (kind == RequestObserve)
+  if (oP != NULL)
   {
-    Observe* oP = calloc(1, sizeof(Observe));
-
-    if (oP != NULL)
-    {
-      snprintf(oP->path, sizeof(oP->path), "%s", path);
-      memcpy(oP->token, m.token, 8);
-      oP->next        = cP->observeList;
-      cP->observeList = oP;
-    }
+    snprintf(oP->path, sizeof(oP->path), "%s", path);
+    memcpy(oP->token, m.token, 8);
+    oP->next        = cP->observeList;
+    cP->observeList = oP;
   }
 
   rP->next    = requestList;
@@ -498,11 +487,30 @@ static bool requestSend(Client* cP, RequestKind kind, int code, const char* path
 
 // -----------------------------------------------------------------------------
 //
-// observeAll - a client's DataChannel's resources observed; under the mutex
+// observeSync - what is observed of a client is what its DataChannel says, and nothing else; under the mutex.
+// An observation that is not the DataChannel's any more is forgotten here - its next notification is reset, and
+// the client stops it (RFC 7641, 3.6)
 //
-static void observeAll(Client* cP)
+static void observeSync(Client* cP)
 {
   Endpoint* eP = endpointOf(cP->ep);
+
+  for (Observe** oPP = &cP->observeList; *oPP != NULL; )
+  {
+    Observe* oP     = *oPP;
+    bool     wanted = false;
+
+    for (int ix = 0; (eP != NULL) && (ix < eP->paths) && (wanted == false); ix++)
+      wanted = (strcmp(oP->path, eP->pathV[ix]) == 0);
+
+    if (wanted == true)
+      oPP = &oP->next;
+    else
+    {
+      *oPP = oP->next;
+      free(oP);
+    }
+  }
 
   for (int ix = 0; (eP != NULL) && (ix < eP->paths); ix++)
   {
@@ -528,7 +536,7 @@ static CorNode* valueOf(CorAlloc* kaP, const char* name, const char* text)
   char*  rest;
   double d = strtod(text, &rest);
 
-  if ((text[0] != 0) && (*rest == 0) && (isfinite(d) != 0) && (text[0] != ' ') && (strncmp(text, "0x", 2) != 0) && (strncmp(text, "0X", 2) != 0))
+  if ((text[0] != 0) && (*rest == 0) && (isfinite(d) != 0) && (strpbrk(text, "xX \t\n\v\f\r") == NULL))   // strtod takes hex and leading space
   {
     if ((strchr(text, '.') == NULL) && (strchr(text, 'e') == NULL) && (strchr(text, 'E') == NULL))
     {
@@ -569,7 +577,7 @@ static void valueIn(const char* ep, const char* path, const CoapMessage* mP)
 
   CorAlloc ka;
   char     buf[4096];
-  char     text[1025];
+  char     text[DATAGRAM_MAX + 1];
 
   snprintf(text, sizeof(text), "%.*s", mP->payloadLen, (const char*) mP->payload);
   corAllocBufferInit(&ka, buf, sizeof(buf), 8 * 1024, NULL, "iotalwm2m value");
@@ -734,7 +742,7 @@ static void registration(const CoapMessage* mP, const char* path, const struct s
     else
       COR_V("iotalwm2m: %s registered - no DataChannel has it", ep);
 
-    observeAll(cP);
+    observeSync(cP);
     return;
   }
 
@@ -806,6 +814,27 @@ static const char* codeText(int code, char* buf, int size)
 
 // -----------------------------------------------------------------------------
 //
+// observeForget - an observation the client does not have (any more), by its token; under the mutex
+//
+static void observeForget(Client* cP, const unsigned char* token)
+{
+  for (Observe** oPP = &cP->observeList; *oPP != NULL; oPP = &(*oPP)->next)
+  {
+    if (memcmp((*oPP)->token, token, 8) == 0)
+    {
+      Observe* oP = *oPP;
+
+      *oPP = oP->next;
+      free(oP);
+      return;
+    }
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // responseIn - a response to a request of ours (piggybacked or separate); under the mutex
 //
 static void responseIn(Request* rP, const CoapMessage* mP)
@@ -828,17 +857,8 @@ static void responseIn(Request* rP, const CoapMessage* mP)
 
       Client* cP = clientByEp(rP->ep);
 
-      for (Observe** oPP = (cP != NULL) ? &cP->observeList : NULL; (oPP != NULL) && (*oPP != NULL); oPP = &(*oPP)->next)
-      {
-        if (memcmp((*oPP)->token, rP->token, 8) == 0)
-        {
-          Observe* oP = *oPP;
-
-          *oPP = oP->next;
-          free(oP);
-          break;
-        }
-      }
+      if (cP != NULL)
+        observeForget(cP, rP->token);
     }
     break;
 
@@ -892,13 +912,20 @@ static void datagramIn(const unsigned char* buf, int len, const struct sockaddr_
   CoapMessage m;
 
   if (coapParse(buf, len, &m) == false)
+  {
+    if ((len >= 4) && ((buf[0] >> 4) == ((1 << 2) | COAP_CON)))
+      empty(COAP_RST, (buf[2] << 8) | buf[3], aP, aLen);   // a confirmable message that is malformed is rejected (RFC 7252, 4.2)
     return;
+  }
 
   //
-  // A request: the Registration interface
+  // A request: the Registration interface. In an ACK or an RST there is none
   //
   if ((m.code >= 1) && (m.code < 32))
   {
+    if ((m.type != COAP_CON) && (m.type != COAP_NON))
+      return;
+
     char path[256];
 
     coapPath(&m, path, sizeof(path));
@@ -907,10 +934,17 @@ static void datagramIn(const unsigned char* buf, int len, const struct sockaddr_
   }
 
   //
-  // An empty ACK - a request of ours acknowledged, its response to come; an RST - refused
+  // An empty ACK - a request of ours acknowledged, its response to come; an RST - refused; a CON - a "CoAP ping",
+  // whose pong is an RST (RFC 7252, 4.3)
   //
   if (m.code == COAP_EMPTY)
   {
+    if (m.type == COAP_CON)
+      empty(COAP_RST, m.mid, aP, aLen);
+
+    if ((m.type != COAP_ACK) && (m.type != COAP_RST))
+      return;
+
     for (Request* rP = requestList; rP != NULL; rP = rP->next)
     {
       if (rP->mid != m.mid)
@@ -921,7 +955,7 @@ static void datagramIn(const unsigned char* buf, int len, const struct sockaddr_
         rP->acked    = true;
         rP->deadline = now() + RESPONSE_WAIT;
       }
-      else if (m.type == COAP_RST)
+      else
       {
         COR_W("iotalwm2m: %s reset the request for /%s", rP->ep, rP->path);
         if (rP->kind == RequestExecute)
@@ -936,15 +970,16 @@ static void datagramIn(const unsigned char* buf, int len, const struct sockaddr_
   }
 
   //
-  // A response - to a request in flight, else a notification of an observation
+  // A response - to a request in flight, else a notification of an observation. One that is neither is reset,
+  // confirmable or not: a client that notifies stops (RFC 7641, 3.6)
   //
-  if (m.type == COAP_CON)
-    empty(COAP_ACK, m.mid, aP, aLen);
-
   for (Request* rP = requestList; rP != NULL; rP = rP->next)
   {
     if ((m.tkl == 8) && (memcmp(rP->token, m.token, 8) == 0))
     {
+      if (m.type == COAP_CON)
+        empty(COAP_ACK, m.mid, aP, aLen);
+
       requestUnlink(rP);
       responseIn(rP, &m);
       free(rP->executionId);
@@ -959,17 +994,23 @@ static void datagramIn(const unsigned char* buf, int len, const struct sockaddr_
     {
       if ((m.tkl == 8) && (memcmp(oP->token, m.token, 8) == 0))
       {
+        if (m.type == COAP_CON)
+          empty(COAP_ACK, m.mid, aP, aLen);
+
         if (m.code == COAP_CONTENT)
           valueIn(cP->ep, oP->path, &m);
+        else if ((m.code >> 5) != 2)                  // an error: the client's last notification (RFC 7641, 3.2)
+        {
+          COR_W("iotalwm2m: %s /%s: the client ended the observation", cP->ep, oP->path);
+          observeForget(cP, oP->token);
+        }
         return;
       }
     }
   }
 
-  if (m.type == COAP_NON)
-    empty(COAP_RST, m.mid, aP, aLen);                 // an observation no one has: the client stops it
-  else if (m.type == COAP_CON)
-    COR_V("iotalwm2m: a response no request has - acknowledged");
+  if ((m.type == COAP_CON) || (m.type == COAP_NON))
+    empty(COAP_RST, m.mid, aP, aLen);
 }
 
 
@@ -1047,7 +1088,7 @@ static void* serverThread(void* unused)
 {
   (void) unused;
 
-  unsigned char buf[2048];
+  unsigned char buf[DATAGRAM_MAX];
 
   while (stopping == false)
   {
@@ -1057,9 +1098,11 @@ static void* serverThread(void* unused)
     {
       struct sockaddr_storage addr;
       socklen_t               addrLen = sizeof(addr);
-      int                     n       = recvfrom(sock, buf, sizeof(buf), 0, (struct sockaddr*) &addr, &addrLen);
+      int                     n       = recvfrom(sock, buf, sizeof(buf), MSG_TRUNC, (struct sockaddr*) &addr, &addrLen);
 
-      if (n > 0)
+      if (n > (int) sizeof(buf))
+        COR_W("iotalwm2m: a datagram of %d bytes dropped - %d at the most", n, DATAGRAM_MAX);
+      else if (n > 0)
       {
         pthread_mutex_lock(&mutex);
         datagramIn(buf, n, &addr, addrLen);
@@ -1124,6 +1167,7 @@ int lwm2mServerOpen(unsigned short port, const BridgeBroker* _brokerP)
   stopping = false;
   if (pthread_create(&thread, NULL, serverThread, NULL) != 0)
   {
+    COR_E("iotalwm2m: no thread for the LwM2M server");
     close(sock);
     sock = -1;
     return BRIDGE_ERR;
@@ -1223,12 +1267,12 @@ static bool pathCheck(const char* path, char* out, int size)
 
 // -----------------------------------------------------------------------------
 //
-// infoRead - a DataChannel's channelInfo: "observe" into the endpoint; false: refused
+// infoRead - a DataChannel's channelInfo: "observe" into the endpoint; BRIDGE_OK, BRIDGE_BAD_INPUT: refused, BRIDGE_ERR: out of memory
 //
-static bool infoRead(const char* endpoint, const char* info, Endpoint* eP)
+static int infoRead(const char* endpoint, const char* info, Endpoint* eP)
 {
   if (info == NULL)
-    return true;
+    return BRIDGE_OK;
 
   CorAlloc ka;
   CorJson  cj;
@@ -1237,7 +1281,7 @@ static bool infoRead(const char* endpoint, const char* info, Endpoint* eP)
   bool     ok   = true;
 
   if (copy == NULL)
-    return false;
+    return BRIDGE_ERR;
 
   corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 16 * 1024, NULL, "iotalwm2m info");
   corJsonCreate(&cj, &ka);
@@ -1287,7 +1331,7 @@ static bool infoRead(const char* endpoint, const char* info, Endpoint* eP)
 
   corAllocBufferReset(&ka, false);
   free(copy);
-  return ok;
+  return (ok == true) ? BRIDGE_OK : BRIDGE_BAD_INPUT;
 }
 
 
@@ -1308,15 +1352,19 @@ int lwm2mEndpointAdd(const char* endpoint, const char* info)
   if (eP == NULL)
     return BRIDGE_ERR;
 
-  if (infoRead(endpoint, info, eP) == false)
+  int r = infoRead(endpoint, info, eP);
+
+  if ((r == BRIDGE_OK) && (((eP->endpoint = strdup(endpoint)) == NULL) || ((eP->name = strdup(endpoint)) == NULL)))
+    r = BRIDGE_ERR;
+
+  if (r != BRIDGE_OK)
   {
+    free(eP->endpoint);
     free(eP);
-    return BRIDGE_BAD_INPUT;
+    return r;
   }
 
-  eP->endpoint = strdup(endpoint);
-  eP->name     = strdup(endpoint);
-  eP->prefix   = (endpoint[len - 1] == '*');
+  eP->prefix = (endpoint[len - 1] == '*');
   if (eP->prefix)
     eP->name[len - 1] = 0;
 
@@ -1326,10 +1374,7 @@ int lwm2mEndpointAdd(const char* endpoint, const char* info)
   endpointList = eP;
 
   for (Client* cP = clientList; cP != NULL; cP = cP->next)   // clients already registered: observed now
-  {
-    if (endpointOf(cP->ep) == eP)
-      observeAll(cP);
-  }
+    observeSync(cP);
 
   pthread_mutex_unlock(&mutex);
   return BRIDGE_OK;
@@ -1339,7 +1384,7 @@ int lwm2mEndpointAdd(const char* endpoint, const char* info)
 
 // -----------------------------------------------------------------------------
 //
-// lwm2mEndpointDel - the observations stay: their notifications are records no DataChannel has
+// lwm2mEndpointDel - its clients are another DataChannel's now, or no one's: observed as that one says
 //
 int lwm2mEndpointDel(const char* endpoint)
 {
@@ -1356,6 +1401,9 @@ int lwm2mEndpointDel(const char* endpoint)
       break;
     }
   }
+
+  for (Client* cP = clientList; cP != NULL; cP = cP->next)
+    observeSync(cP);
 
   pthread_mutex_unlock(&mutex);
 

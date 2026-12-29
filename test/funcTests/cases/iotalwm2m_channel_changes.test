@@ -1,0 +1,116 @@
+#
+# FILE            iotalwm2m_channel_changes.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# DataChannels made, changed and deleted over the API while their client is registered: what is observed of it is what its
+# DataChannel says - at once, no new registration needed. A notification of a resource that is not observed any more is
+# reset, and the client does not notify it again (RFC 7641).
+#
+# REQUIRE_FEATURE: CHANNEL_CRUD
+#
+--NAME--
+iotalwm2m - a DataChannel made, changed and deleted while its client is registered
+
+--TAGS--
+iotalwm2m
+
+--INIT--
+rm -rf "${LWM2M_TEST_DIR:?}"
+mkdir -p "$LWM2M_TEST_DIR"
+cat > "$LWM2M_TEST_DIR/bridges.json" <<EOF
+{ "iotalwm2m": { "server": { "port": $LWM2M_COAP_PORT }, "ngsild": { "defaultEntity": false } } }
+EOF
+brokerStart
+clientStart pump-1 18631 --res 3303/0/5700=21 --res 3/0/9=87
+
+--RUN--
+C="http://localhost:$LWM2M_PORT/ngsi-ld/ex/v1/dataChannels"
+P=urn:ngsi-ld:Pump:pump-1
+
+echo "01. pump-1 is registered, and no DataChannel has it - one is made: its temperature is observed"
+echo "=============================================================================================="
+curl -s -o /dev/null -w "POST: %{http_code}\n" "$C" -H 'Content-Type: application/json' -d '{
+  "type": "DataChannel", "bridgeId": "urn:ngsi-ld:ContextBridge:iotalwm2m", "channelTarget": "pump-*",
+  "channelInfo": [ { "key": "observe", "value": "3303/0/5700" } ],
+  "recordEntities": [ { "type": "Pump", "id": "urn:ngsi-ld:Pump:{@deviceId}",
+                        "attributes": { "temperature": { "column": "3303/0/5700" }, "battery": { "column": "3/0/9" } } } ] }'
+clientAwait pump-1 'OBSERVE 3303/0/5700'
+entityAwait $P '"temperature": 21'
+entityGet $P keyValues
+echo
+echo
+
+
+echo "02. PATCH its channelInfo - the battery observed, the temperature not: its next notification is reset, 22 is no record"
+echo "======================================================================================================================"
+ID=$(curl -s "$C" | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["id"])')
+curl -s -o /dev/null -w "PATCH: %{http_code}\n" -X PATCH "$C/$ID" -H 'Content-Type: application/json' -d '{ "channelInfo": [ { "key": "observe", "value": "3/0/9" } ] }'
+clientAwait pump-1 'OBSERVE 3/0/9'
+entityAwait $P '"battery": 87'
+clientCtl pump-1 'set?path=3303/0/5700&value=22'
+clientAwait pump-1 'RESET 3303/0/5700'
+entityGet $P keyValues
+echo
+echo
+
+
+echo "03. DELETE it - the battery's next notification is reset too"
+echo "============================================================"
+curl -s -o /dev/null -w "DELETE: %{http_code}\n" -X DELETE "$C/$ID"
+clientCtl pump-1 'set?path=3/0/9&value=86'
+clientAwait pump-1 'RESET 3/0/9'
+entityGet $P keyValues
+clientLog pump-1 | sed 's|rd/[0-9a-f]*|rd/<id>|'
+echo
+echo
+
+
+--TEARDOWN--
+clientStop
+brokerStop
+
+
+--EXPECT--
+01. pump-1 is registered, and no DataChannel has it - one is made: its temperature is observed
+==============================================================================================
+POST: 201
+pump-1: OBSERVE 3303/0/5700
+{
+  "id": "urn:ngsi-ld:Pump:pump-1",
+  "temperature": 21,
+  "type": "Pump"
+}
+
+
+02. PATCH its channelInfo - the battery observed, the temperature not: its next notification is reset, 22 is no record
+======================================================================================================================
+PATCH: 204
+pump-1: OBSERVE 3/0/9
+pump-1: RESET 3303/0/5700
+{
+  "battery": 87,
+  "id": "urn:ngsi-ld:Pump:pump-1",
+  "temperature": 21,
+  "type": "Pump"
+}
+
+
+03. DELETE it - the battery's next notification is reset too
+============================================================
+DELETE: 204
+pump-1: RESET 3/0/9
+{
+  "battery": 87,
+  "id": "urn:ngsi-ld:Pump:pump-1",
+  "temperature": 21,
+  "type": "Pump"
+}
+REGISTERED rd/<id>
+OBSERVE 3303/0/5700
+OBSERVE 3/0/9
+RESET 3303/0/5700
+RESET 3/0/9
+
+

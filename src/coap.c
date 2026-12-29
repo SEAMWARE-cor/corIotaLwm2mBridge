@@ -78,6 +78,9 @@ bool coapParse(const unsigned char* buf, int len, CoapMessage* mP)
   if ((mP->tkl > 8) || (4 + mP->tkl > len))
     return false;
 
+  if ((mP->code == COAP_EMPTY) && (len > 4))
+    return false;                                     // an empty message is its header alone (4.1)
+
   memcpy(mP->token, &buf[4], mP->tkl);
 
   const unsigned char* p      = &buf[4 + mP->tkl];
